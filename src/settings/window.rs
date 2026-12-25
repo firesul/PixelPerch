@@ -150,6 +150,8 @@ struct Win {
     scale: f32,
     /// The title bar and Mica are light.
     light: bool,
+    /// True when Windows 11's Mica backdrop was applied.
+    mica: bool,
 }
 
 /// What the window shows, and everything needed to draw it.
@@ -242,8 +244,8 @@ fn create(dev: &RenderDevice) -> Result<()> {
         )?;
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let _ = SetWindowPos(hwnd, None, 0, 0, (START_W * scale) as i32, (START_H * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
-        glass(hwnd, false);
-        let win = Win::new(hwnd, dev.clone(), scale)?;
+        let mica = glass(hwnd, false);
+        let win = Win::new(hwnd, dev.clone(), scale, mica)?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(win)) as isize);
         OPEN.with(|o| o.set(hwnd.0 as isize));
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -277,7 +279,8 @@ const SOLID_LIGHT: Rgba = Rgba(0xF3, 0xF3, 0xF3, 0xFF);
 const TROUBLE_LIGHT: Rgba = Rgba(0xC4, 0x2B, 0x1C, 0xFF);
 
 /// Dark or light title bar and Windows 11's Mica behind the whole window.
-pub fn glass(hwnd: HWND, light: bool) {
+/// Returns true if the system backdrop (Mica) was actually applied.
+pub fn glass(hwnd: HWND, light: bool) -> bool {
     unsafe {
         let dark = BOOL::from(!light);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), size_of::<BOOL>() as u32);
@@ -287,12 +290,15 @@ pub fn glass(hwnd: HWND, light: bool) {
         }
         if !crate::winver::is_11() {
             // No Mica: the window paints its own background.
-            return;
+            return false;
         }
         let kind = DWMSBT_MAINWINDOW;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as *const std::ffi::c_void, size_of_val(&kind) as u32);
-        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        let mica = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as *const std::ffi::c_void, size_of_val(&kind) as u32).is_ok();
+        if mica {
+            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        }
+        mica
     }
 }
 
@@ -326,7 +332,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 }
 
 impl Win {
-    fn new(hwnd: HWND, dev: RenderDevice, scale: f32) -> Result<Win> {
+    fn new(hwnd: HWND, dev: RenderDevice, scale: f32, mica: bool) -> Result<Win> {
         // What an earlier window was told is no news; a dialog still up is.
         backup::forget();
         if backup::state() == backup::State::Choosing {
@@ -356,6 +362,7 @@ impl Win {
             tracking: false,
             scale,
             light: false,
+            mica,
         })
     }
 
@@ -563,7 +570,7 @@ impl Win {
         let light = is_light_theme(active);
         if light != self.light {
             self.light = light;
-            glass(self.hwnd, light);
+            self.mica = glass(self.hwnd, light);
         }
         widgets::set_light(light);
         let theme = Theme { text: ink(), subtext: faint(0x9E), accent: widgets::window_accent(accent), ..Theme::default() };
@@ -571,7 +578,7 @@ impl Win {
         let surface = self.surface.clone();
         let dwrite = self.dev.dwrite.clone();
         self.view.clamp_scroll();
-        let blur = crate::render::blur_behind();
+        let blur = self.mica && crate::render::blur_behind();
         let view = &self.view;
         let res = draw_on(&surface, &dwrite, &self.text, &theme, self.scale, |p| view.draw(p, !blur, &mut hits));
         if let Err(e) = res {
